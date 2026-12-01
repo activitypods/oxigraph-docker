@@ -1,13 +1,15 @@
 // SPARQL protocol handling adapted from oxigraph-cli (MIT OR Apache-2.0)
+use crate::functions;
+use crate::jsonld;
 use crate::http::{HttpError, bad_request, internal_server_error};
 use oxhttp::model::header::{ACCEPT, CONTENT_TYPE};
 use oxhttp::model::{Body, Request, Response, StatusCode};
 use oxigraph::io::{RdfFormat, RdfSerializer};
 use oxigraph::model::{GraphName, IriParseError, NamedNode, NamedOrBlankNode};
 use oxigraph::sparql::results::{QueryResultsFormat, QueryResultsSerializer};
-use oxigraph::sparql::{CancellationToken, QueryResults, SparqlEvaluator};
+use oxigraph::sparql::{CancellationToken, QueryResults};
 use oxigraph::store::Store;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::thread;
 use std::time::Duration;
@@ -70,7 +72,7 @@ pub fn query(
     let default_graph_uris = params.remove_all("default-graph-uri");
     let named_graph_uris = params.remove_all("named-graph-uri");
 
-    let mut evaluator = SparqlEvaluator::new();
+    let mut evaluator = functions::evaluator();
     if let Some(timeout) = timeout {
         let token = CancellationToken::new();
         evaluator = evaluator.with_cancellation_token(token.clone());
@@ -116,12 +118,26 @@ pub fn query(
             (body, format.media_type())
         }
         QueryResults::Graph(triples) => {
-            let format = rdf_format(request)?;
-            let mut serializer = RdfSerializer::from_format(format).for_writer(Vec::new());
+            let format = rdf_format(request, RdfFormat::Turtle)?;
+            if matches!(format, RdfFormat::JsonLd { .. }) {
+                let body = jsonld::serialize(triples).map_err(internal_server_error)?;
+                return Response::builder()
+                    .header(CONTENT_TYPE, format.media_type())
+                    .body(body.into())
+                    .map_err(internal_server_error);
+            }
+            let mut serializer = RdfSerializer::from_format(format);
+            for (name, iri) in prefixes(query) {
+                serializer = serializer.with_prefix(name, iri).map_err(bad_request)?;
+            }
+            let mut serializer = serializer.for_writer(Vec::new());
+            // Like Jena, which builds a graph from CONSTRUCT results
+            let mut seen = HashSet::new();
             for triple in triples {
-                serializer
-                    .serialize_triple(&triple.map_err(internal_server_error)?)
-                    .map_err(internal_server_error)?;
+                let triple = triple.map_err(internal_server_error)?;
+                if seen.insert(triple.clone()) {
+                    serializer.serialize_triple(&triple).map_err(internal_server_error)?;
+                }
             }
             (serializer.finish().map_err(internal_server_error)?, format.media_type())
         }
@@ -132,10 +148,39 @@ pub fn query(
         .map_err(internal_server_error)
 }
 
+/// Prefixes declared in the query, which Jena reuses in its Turtle output
+fn prefixes(query: &str) -> Vec<(&str, &str)> {
+    let mut prefixes = Vec::new();
+    let mut rest = query;
+    loop {
+        rest = rest.trim_start();
+        if rest.starts_with('#') {
+            rest = rest.split_once('\n').map_or("", |(_, r)| r);
+            continue;
+        }
+        let keyword = rest.get(..6).unwrap_or_default();
+        let is_prefix = keyword.eq_ignore_ascii_case("prefix");
+        if !is_prefix && !keyword.get(..4).unwrap_or_default().eq_ignore_ascii_case("base") {
+            return prefixes;
+        }
+        let Some((declaration, after)) = rest.split_once('>') else {
+            return prefixes;
+        };
+        if is_prefix {
+            if let Some((name, iri)) = declaration[6..].split_once(':') {
+                if let Some(iri) = iri.trim().strip_prefix('<') {
+                    prefixes.push((name.trim(), iri));
+                }
+            }
+        }
+        rest = after;
+    }
+}
+
 pub fn update(store: &Store, update: &str, mut params: Params) -> Result<Response<Body>, HttpError> {
     let default_graph_uris = params.remove_all("using-graph-uri");
     let named_graph_uris = params.remove_all("using-named-graph-uri");
-    let mut prepared = SparqlEvaluator::new()
+    let mut prepared = functions::evaluator()
         .parse_update(update)
         .map_err(bad_request)?;
     if !default_graph_uris.is_empty() || !named_graph_uris.is_empty() {
@@ -158,11 +203,11 @@ pub fn update(store: &Store, update: &str, mut params: Params) -> Result<Respons
         .map_err(internal_server_error)
 }
 
-pub fn rdf_format(request: &Request<Body>) -> Result<RdfFormat, HttpError> {
+pub fn rdf_format(request: &Request<Body>, default: RdfFormat) -> Result<RdfFormat, HttpError> {
     negotiate(
         request,
         RdfFormat::from_media_type,
-        RdfFormat::NQuads,
+        default,
         &[("application", RdfFormat::NQuads), ("text", RdfFormat::Turtle)],
     )
 }
@@ -212,7 +257,7 @@ fn negotiate<F: Copy>(
             continue;
         }
         let Some((base, sub)) = possible.split(';').next().unwrap_or(possible).split_once('/') else {
-            return Err(bad_request(format!("Invalid media type: '{possible}'")));
+            continue;
         };
         let (base, sub) = (base.trim(), sub.trim());
         let format = if base == "*" && sub == "*" {
@@ -227,10 +272,6 @@ fn negotiate<F: Copy>(
             result_score = score;
         }
     }
-    result.ok_or_else(|| {
-        (
-            StatusCode::NOT_ACCEPTABLE,
-            format!("No supported format in the Accept header: {header}"),
-        )
-    })
+    // Like Fuseki, which SemApps sometimes calls with "Accept: undefined"
+    Ok(result.unwrap_or(default))
 }

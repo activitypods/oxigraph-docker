@@ -1,4 +1,4 @@
-use crate::datasets::is_valid_name;
+use crate::datasets::{Dataset, is_valid_name};
 use crate::sparql::{self, Params};
 use crate::{App, backup};
 use base64::Engine;
@@ -7,7 +7,6 @@ use oxhttp::model::header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
 use oxhttp::model::{Body, Request, Response, StatusCode};
 use oxigraph::io::{RdfFormat, RdfParser};
 use oxigraph::model::{GraphName, NamedNode};
-use oxigraph::store::Store;
 use serde_json::{Value, json};
 use std::fmt;
 use std::io::{self, Read};
@@ -19,8 +18,11 @@ const MAX_BODY_SIZE: u64 = 128 * 1024 * 1024;
 pub type HttpError = (StatusCode, String);
 
 pub fn handle(app: &Arc<App>, request: &mut Request<Body>) -> Response<Body> {
-    if let Err(e) = authenticate(app, request) {
-        return e;
+    // Like Fuseki, the ping doesn't require authentication
+    if request.uri().path() != "/$/ping" {
+        if let Err(e) = authenticate(app, request) {
+            return e;
+        }
     }
     route(app, request).unwrap_or_else(|(status, message)| error(status, message))
 }
@@ -115,7 +117,7 @@ fn dataset_json(name: String) -> Value {
     json!({ "ds.name": format!("/{name}"), "ds.state": true })
 }
 
-fn get_store(app: &App, name: &str) -> Result<Arc<Store>, HttpError> {
+fn get_store(app: &App, name: &str) -> Result<Arc<Dataset>, HttpError> {
     app.datasets
         .get(name)
         .map_err(internal_server_error)?
@@ -199,6 +201,7 @@ fn sparql_endpoint(
         }
         Operation::Update(update) if allow_update => {
             params.remove_all("update");
+            let _lock = store.lock_writes();
             sparql::update(&store, &update, params)
         }
         _ => Err(method_not_allowed()),
@@ -223,7 +226,7 @@ fn data_endpoint(app: &App, name: &str, request: &mut Request<Body>) -> Result<R
     let store = get_store(app, name)?;
     match request.method().as_str() {
         "GET" => {
-            let format = sparql::rdf_format(request)?;
+            let format = sparql::rdf_format(request, RdfFormat::NQuads)?;
             if graph.is_none() && !format.supports_datasets() {
                 return Err(bad_request(format!(
                     "{} cannot serialize a whole dataset, use N-Quads or TriG",
@@ -250,6 +253,7 @@ fn data_endpoint(app: &App, name: &str, request: &mut Request<Body>) -> Result<R
                 .map_err(internal_server_error)
         }
         method @ ("POST" | "PUT") => {
+            let _lock = store.lock_writes();
             let content_type = content_type(request).ok_or_else(|| bad_request("No Content-Type given"))?;
             let format = RdfFormat::from_media_type(&content_type)
                 .ok_or_else(|| (StatusCode::UNSUPPORTED_MEDIA_TYPE, format!("Unsupported Content-Type: {content_type}")))?;

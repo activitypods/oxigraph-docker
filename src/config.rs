@@ -13,6 +13,8 @@ pub struct Config {
     pub close_after: u64,
     pub max_open_datasets: usize,
     pub max_open_files: u32,
+    pub write_buffer_size: usize,
+    pub arena_block_size: usize,
     pub query_timeout: Option<u64>,
     pub http_timeout: u64,
 }
@@ -28,6 +30,8 @@ impl Config {
             close_after: parse("CLOSE_AFTER", 300)?,
             max_open_datasets: parse("MAX_OPEN_DATASETS", 100)?,
             max_open_files: parse("MAX_OPEN_FILES_PER_DATASET", 64)?,
+            write_buffer_size: parse("WRITE_BUFFER_SIZE", 4 << 20)?,
+            arena_block_size: parse("ARENA_BLOCK_SIZE", 64 << 10)?,
             query_timeout: var("QUERY_TIMEOUT")
                 .map(|v| v.parse().map_err(|_| format!("Invalid QUERY_TIMEOUT: {v}")))
                 .transpose()?,

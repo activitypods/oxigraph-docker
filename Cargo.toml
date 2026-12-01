@@ -1,6 +1,6 @@
 [package]
 name = "oxigraph-docker"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
@@ -16,7 +16,12 @@ flate2 = "1"
 oxhttp = "0.3"
 oxigraph = "0.5.13"
 serde_json = "1"
+tikv-jemallocator = { version = "0.6", features = ["unprefixed_malloc_on_supported_platforms"] }
 url = "2"
 
 [profile.release]
 lto = "thin"
+
+# Adds write buffer, arena block size and info log files options
+[patch.crates-io]
+oxigraph = { path = "vendor/oxigraph" }
